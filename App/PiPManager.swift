@@ -162,6 +162,8 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     @Published private(set) var capturedCount = 0
     @Published private(set) var message = ""
     @Published private(set) var blocked = false
+    /// 诊断用：最近一次画中画状态变化。出问题时报这一行就够定位断在哪一步。
+    @Published private(set) var diag = "尚未启动"
     @Published private(set) var supported = AVPictureInPictureController.isPictureInPictureSupported()
 
     private var pipController: AVPictureInPictureController?
@@ -258,13 +260,17 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.readNow(pb: UIPasteboard.general)
         }
 
-        // 承载视图必须真实挂在窗口上（不能 hidden、不能不加入层级、不能是零尺寸），
-        // 否则 startPictureInPicture() 会静默失败。
-        let host = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
+        // 承载视图必须真实挂在窗口上，而且必须「真的可见」。
+        // 之前是 2x2 + alpha 0.02：启动那一下能进小窗，但 App 一切后台，
+        // 系统就判定这个 PiP 源视图不可渲染，直接把小窗结束掉——
+        // 表现就是「切到别的 App 小窗就没了」。
+        // 现在给真实尺寸、alpha 1.0，只让背景透明：看得见的是透明像素，系统认它是个正常视图。
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 64, height: 36))
         host.backgroundColor = .clear
-        host.alpha = 0.02
+        host.isOpaque = false
         host.isUserInteractionEnabled = false
         window.addSubview(host)
+        window.bringSubviewToFront(host)
         sourceView = host
 
         let vc = QPPiPViewController()
@@ -508,15 +514,18 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     private func startAudioKeepAlive() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            // 不再用 .mixWithOthers：混音状态下系统不把本 App 当「正在播放」，
+            // 后台执行权很快被收回，小窗也就跟着没了。独占 playback 才守得住。
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {
             message = "音频会话启动失败：\(error.localizedDescription)"
+            diag = "音频会话失败 \(error.localizedDescription)"
         }
         if silence == nil, let url = Self.toneFileURL() {
             silence = try? AVAudioPlayer(contentsOf: url)
             silence?.numberOfLoops = -1
-            silence?.volume = 1.0
+            silence?.volume = 0.05
             silence?.prepareToPlay()
         }
         silence?.play()
@@ -527,6 +536,38 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         NotificationCenter.default.addObserver(
             self, selector: #selector(audioInterrupted(_:)),
             name: AVAudioSession.interruptionNotification, object: nil)
+
+        // 前后台切换是画中画最容易断的一刀：系统会把音频会话按下去，
+        // 会话一 inactive，保活就没了。这里切换的瞬间重新顶起来。
+        let c = NotificationCenter.default
+        c.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
+        c.addObserver(self, selector: #selector(appDidEnterBackground),
+                      name: UIApplication.didEnterBackgroundNotification, object: nil)
+        c.removeObserver(self, name: UIApplication.willEnterForegroundNotification, object: nil)
+        c.addObserver(self, selector: #selector(appWillEnterForeground),
+                      name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    @objc private func appDidEnterBackground() {
+        guard running || starting else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        silence?.play()
+        diag = "切后台 \(Self.clockText()) · 小窗\(pipController?.isPictureInPictureActive == true ? "在" : "不在")"
+    }
+
+    @objc private func appWillEnterForeground() {
+        guard running || starting else { return }
+        // 回前台发现小窗已经被系统收掉了，说明保活没守住，立刻补一次
+        if pipController?.isPictureInPictureActive != true {
+            diag = "回前台发现小窗已掉 \(Self.clockText())，补开"
+            attemptStartPiP(attempt: 3)
+        }
+    }
+
+    static func clockText() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f.string(from: Date())
     }
 
     @objc private func audioInterrupted(_ note: Notification) {
@@ -760,6 +801,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.starting = false
             self.running = true
             self.message = "监控中：切到任意 App 继续复制"
+            self.diag = "已进小窗 \(Self.clockText())"
             QPSharedHistory.setPip(true)
             QPSharedHistory.setWant(true)
             UserDefaults.standard.set(true, forKey: "qp.autoPiP")
@@ -773,7 +815,11 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
-        DispatchQueue.main.async { self.finish() }
+        DispatchQueue.main.async {
+            // 不是用户点结束、而是系统把小窗收掉时，这句会留在页面上，便于判断
+            self.diag = "小窗被结束 \(Self.clockText())"
+            self.finish()
+        }
     }
 
     func pictureInPictureController(
@@ -786,6 +832,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.cleanup()
             let e = error as NSError
             self.message = "画中画启动失败（\(e.domain) \(e.code)）：\(e.localizedDescription)"
+            self.diag = "启动失败 \(e.domain)/\(e.code) \(Self.clockText())"
         }
     }
 
@@ -992,6 +1039,10 @@ struct PiPControlView: View {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
+                    // 画中画状态诊断：出问题时这一行直接说明断在哪一步
+                    Text(pip.diag)
+                        .font(.caption2)
+                        .foregroundColor(.secondary.opacity(0.8))
                 } footer: {
                     Text("小窗就是系统画中画：可以拖到屏幕边框缩成小图标，点小窗上的 ✕ 结束。"
                          + "小窗消失 = 停止监听。")
